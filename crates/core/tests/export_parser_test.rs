@@ -21,12 +21,14 @@ export function greet(name) {
 "#;
 
     let tree = parse_and_convert_to_tree("test.ts", code).unwrap();
-    let function = tree.children.first().expect("expected exported function");
+    let export = tree.children.first().expect("expected exported function");
 
-    assert_eq!(function.label, "greet");
-    assert_eq!(function.value, "FunctionDeclaration");
-    assert_eq!(function.children.first().map(|child| child.label.as_str()), Some("name"));
-    assert!(contains_value(function, "ReturnStatement"));
+    assert_eq!(export.label, "ExportNamedDeclaration");
+    assert!(contains_label(export, "Function"));
+    // The function's own name is left out, so a declaration and an arrow function compare alike.
+    assert!(!contains_value(export, "greet"));
+    assert!(contains_value(export, "name"));
+    assert!(contains_label(export, "ReturnStatement"));
 }
 
 #[test]
@@ -40,12 +42,13 @@ export default class Greeter {
 "#;
 
     let tree = parse_and_convert_to_tree("test.ts", code).unwrap();
-    let class = tree.children.first().expect("expected exported class");
+    let export = tree.children.first().expect("expected exported class");
 
-    assert_eq!(class.label, "Greeter");
-    assert_eq!(class.value, "ClassDeclaration");
-    assert!(contains_label(class, "greet"));
-    assert!(contains_value(class, "ReturnStatement"));
+    assert_eq!(export.label, "ExportDefaultDeclaration");
+    assert!(contains_label(export, "Class"));
+    assert!(contains_value(export, "Greeter"));
+    assert!(contains_value(export, "greet"));
+    assert!(contains_label(export, "ReturnStatement"));
 }
 
 #[test]
@@ -57,13 +60,13 @@ export const loadValue = () => {
 "#;
 
     let tree = parse_and_convert_to_tree("test.ts", code).unwrap();
-    let declaration = tree.children.first().expect("expected exported variable declaration");
-    let variable = declaration.children.first().expect("expected exported variable");
+    let export = tree.children.first().expect("expected exported variable declaration");
 
-    assert_eq!(declaration.value, "VariableDeclaration");
-    assert_eq!(variable.label, "loadValue");
-    assert!(contains_value(variable, "ArrowFunctionExpression"));
-    assert!(contains_value(variable, "ReturnStatement"));
+    assert_eq!(export.label, "ExportNamedDeclaration");
+    assert!(contains_label(export, "VariableDeclaration"));
+    assert!(contains_value(export, "loadValue"));
+    assert!(contains_label(export, "Function"));
+    assert!(contains_label(export, "ReturnStatement"));
 }
 
 #[test]
