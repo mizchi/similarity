@@ -210,9 +210,15 @@ pub fn generate_subtree_fingerprints(
 
     let hash = hasher.finish();
 
-    // Calculate line numbers (simplified - using node id as proxy for line numbers)
-    let start_line = parent_line_offset + node.id as u32;
-    let end_line = start_line + total_weight;
+    // Use the node's real source lines; `parent_line_offset` is the line the parsed code starts on.
+    // shortcut: trees without lines (non-TypeScript parsers) still use node ids, fix when they report spans
+    let (start_line, end_line) = match node.lines {
+        Some((start, end)) => (parent_line_offset + start - 1, parent_line_offset + end - 1),
+        None => (
+            parent_line_offset + node.id as u32,
+            parent_line_offset + node.id as u32 + total_weight,
+        ),
+    };
 
     let fingerprint = SubtreeFingerprint {
         weight: total_weight,
@@ -237,16 +243,21 @@ pub fn create_sliding_windows(
     // Get all subtrees sorted by start line
     let mut all_subtrees: Vec<&SubtreeFingerprint> =
         indexed_func.subtree_index.values().flatten().collect();
-    all_subtrees.sort_by_key(|fp| fp.start_line);
+    // Many subtrees share a line, so break ties to keep the order fixed: outer subtrees first.
+    all_subtrees.sort_by_key(|fp| {
+        (fp.start_line, std::cmp::Reverse(fp.end_line), std::cmp::Reverse(fp.weight), fp.hash)
+    });
 
     // Create windows by combining adjacent subtrees
     for i in 0..all_subtrees.len() {
         let mut current_weight = 0;
         let mut window_hashes = Vec::new();
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut end_line = 0;
 
         for j in i..all_subtrees.len() {
             current_weight += all_subtrees[j].weight;
+            end_line = end_line.max(all_subtrees[j].end_line);
             window_hashes.push(all_subtrees[j].hash);
             all_subtrees[j].hash.hash(&mut hasher);
 
@@ -257,7 +268,7 @@ pub fn create_sliding_windows(
                     hash: hasher.finish(),
                     child_hashes: window_hashes.clone(),
                     start_line: all_subtrees[i].start_line,
-                    end_line: all_subtrees[j].end_line,
+                    end_line,
                     node_type: format!("Window[{}..{}]", i, j),
                     depth: 0,
                 };

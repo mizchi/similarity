@@ -1,4 +1,7 @@
-use similarity_core::{find_function_overlaps, find_overlaps_across_files, OverlapOptions};
+use similarity_core::{
+    find_function_overlaps, find_overlaps_across_files, find_overlaps_with_similarity,
+    OverlapOptions, TSEDOptions,
+};
 use std::collections::HashMap;
 
 #[test]
@@ -269,4 +272,28 @@ function simpleProcessor(items) {
     // The overlap should be substantial (the processing loop)
     let substantial_overlap = overlaps.iter().any(|o| o.node_count >= 10);
     assert!(substantial_overlap, "Should find substantial overlap");
+}
+
+#[test]
+fn test_overlap_lines_stay_inside_the_source() {
+    // Two one-line functions with the same body: every match must point at line 1.
+    let code = "function a() { while (ready) { ping(1, 2, 3, 4, 5, 6, 7, 8, 9); } }\n\
+                function b() { while (ready) { ping(1, 2, 3, 4, 5, 6, 7, 8, 9); } }";
+    let options = OverlapOptions {
+        min_window_size: 10,
+        max_window_size: 10,
+        threshold: 0.5,
+        size_tolerance: 0.2,
+    };
+
+    let overlaps =
+        find_overlaps_with_similarity(code, code, &options, &TSEDOptions::default()).unwrap();
+
+    assert!(!overlaps.is_empty());
+    for detailed in &overlaps {
+        let (start, end) = detailed.overlap.source_lines;
+        assert!(1 <= start && start <= end && end <= 2, "source lines {start}..{end}");
+        let (start, end) = detailed.overlap.target_lines;
+        assert!(1 <= start && start <= end && end <= 2, "target lines {start}..{end}");
+    }
 }

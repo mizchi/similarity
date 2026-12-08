@@ -46,9 +46,16 @@ struct TreeBuilder {
     /// Spans of the statements that hold an arrow's expression body (`() => g()`).
     /// They become `ReturnStatement`, so `() => g()` differs from `() => { g(); }`.
     implicit_returns: Vec<Span>,
+    /// Byte offset where each source line starts, to turn spans into line numbers.
+    line_starts: Vec<u32>,
 }
 
 impl TreeBuilder {
+    /// 1-based line that holds byte `offset`.
+    fn line_of(&self, offset: u32) -> u32 {
+        self.line_starts.partition_point(|&start| start <= offset) as u32
+    }
+
     fn add_to_parent(&mut self, node: TreeNode) {
         match self.stack.iter_mut().rev().find_map(Option::as_mut) {
             Some(parent) => parent.add_child(Rc::new(node)),
@@ -105,7 +112,11 @@ impl<'a> Visit<'a> for TreeBuilder {
             AstKind::BooleanLiteral(lit) => (format!("{ty}:{}", lit.value), ty),
             _ => (ty.clone(), ty),
         };
-        self.stack.push(Some(TreeNode::new(label, value, self.id_counter)));
+        let span = kind.span();
+        let mut node = TreeNode::new(label, value, self.id_counter);
+        node.lines =
+            Some((self.line_of(span.start), self.line_of(span.end.max(span.start + 1) - 1)));
+        self.stack.push(Some(node));
         self.id_counter += 1;
     }
 
@@ -117,12 +128,16 @@ impl<'a> Visit<'a> for TreeBuilder {
 }
 
 pub fn ast_to_tree_node(program: &Program, id_counter: &mut usize) -> Rc<TreeNode> {
+    let line_starts = std::iter::once(0)
+        .chain(program.source_text.match_indices('\n').map(|(i, _)| i as u32 + 1))
+        .collect();
     let mut builder = TreeBuilder {
         stack: Vec::new(),
         root: None,
         id_counter: *id_counter,
         skip_name: None,
         implicit_returns: Vec::new(),
+        line_starts,
     };
     builder.visit_program(program);
     *id_counter = builder.id_counter;
