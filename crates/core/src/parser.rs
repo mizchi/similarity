@@ -1,11 +1,9 @@
 use oxc_allocator::Allocator;
-use oxc_ast::ast::{
-    BindingPattern, BlockStatement, Class, ClassElement, Declaration, ExportDefaultDeclarationKind,
-    Expression, FormalParameter, Function, FunctionBody, Program, PropertyKey, Statement,
-    VariableDeclaration, VariableDeclarator,
-};
+use oxc_ast::ast::Program;
+use oxc_ast::AstKind;
+use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
-use oxc_span::SourceType;
+use oxc_span::{GetSpan, SourceType, Span};
 use std::rc::Rc;
 
 use crate::tree::TreeNode;
@@ -34,416 +32,118 @@ pub fn parse_and_convert_to_tree(
     Ok(ast_to_tree_node(&ret.program, &mut id_counter))
 }
 
+/// Builds a `TreeNode` for every AST node by walking the whole tree with oxc's visitor.
+/// Labels are node types, with the name for identifiers and the operator or value where it changes meaning.
+/// A function declaration and an arrow function get the same shape: both are labelled `Function`, the
+/// declaration's own name is left out, and `ExpressionStatement` wrappers are skipped.
+struct TreeBuilder {
+    /// Open nodes; `None` marks a skipped node whose children go to the nearest open parent.
+    stack: Vec<Option<TreeNode>>,
+    root: Option<TreeNode>,
+    id_counter: usize,
+    /// Span of the name of the function being entered, which is left out of the tree.
+    skip_name: Option<Span>,
+    /// Spans of the statements that hold an arrow's expression body (`() => g()`).
+    /// They become `ReturnStatement`, so `() => g()` differs from `() => { g(); }`.
+    implicit_returns: Vec<Span>,
+    /// Byte offset where each source line starts, to turn spans into line numbers.
+    line_starts: Vec<u32>,
+}
+
+impl TreeBuilder {
+    /// 1-based line that holds byte `offset`.
+    fn line_of(&self, offset: u32) -> u32 {
+        self.line_starts.partition_point(|&start| start <= offset) as u32
+    }
+
+    fn add_to_parent(&mut self, node: TreeNode) {
+        match self.stack.iter_mut().rev().find_map(Option::as_mut) {
+            Some(parent) => parent.add_child(Rc::new(node)),
+            None => self.root = Some(node),
+        }
+    }
+}
+
+impl<'a> Visit<'a> for TreeBuilder {
+    fn enter_node(&mut self, kind: AstKind<'a>) {
+        if let AstKind::BindingIdentifier(ident) = kind {
+            if self.skip_name == Some(ident.span) {
+                self.stack.push(None);
+                return;
+            }
+        }
+        let ty = format!("{:?}", kind.ty());
+        let (label, value) = match kind {
+            AstKind::ExpressionStatement(stmt) => {
+                if !self.implicit_returns.contains(&stmt.span) {
+                    self.stack.push(None);
+                    return;
+                }
+                ("ReturnStatement".to_string(), "ReturnStatement".to_string())
+            }
+            AstKind::Function(func) => {
+                self.skip_name = func.id.as_ref().map(|id| id.span);
+                ("Function".to_string(), ty)
+            }
+            AstKind::ArrowFunctionExpression(arrow) => {
+                if arrow.expression {
+                    self.implicit_returns.extend(arrow.body.statements.first().map(GetSpan::span));
+                }
+                ("Function".to_string(), ty)
+            }
+            // Identifiers are labelled by their name, so a rename costs `rename_cost`.
+            AstKind::IdentifierReference(ident) => (ident.name.to_string(), ident.name.to_string()),
+            AstKind::BindingIdentifier(ident) => (ident.name.to_string(), ident.name.to_string()),
+            AstKind::IdentifierName(ident) => (ident.name.to_string(), ident.name.to_string()),
+            AstKind::PrivateIdentifier(ident) => {
+                (format!("#{}", ident.name), format!("#{}", ident.name))
+            }
+            // Operators and literals are part of what code does: `a + b` is not `a - b`.
+            AstKind::BinaryExpression(expr) => (format!("{ty}:{}", expr.operator.as_str()), ty),
+            AstKind::LogicalExpression(expr) => (format!("{ty}:{}", expr.operator.as_str()), ty),
+            AstKind::AssignmentExpression(expr) => (format!("{ty}:{}", expr.operator.as_str()), ty),
+            AstKind::UnaryExpression(expr) => (format!("{ty}:{}", expr.operator.as_str()), ty),
+            AstKind::UpdateExpression(expr) => {
+                let fix = if expr.prefix { "prefix" } else { "postfix" };
+                (format!("{ty}:{}:{fix}", expr.operator.as_str()), ty)
+            }
+            AstKind::StringLiteral(lit) => (format!("{ty}:{}", lit.value), ty),
+            AstKind::NumericLiteral(lit) => (format!("{ty}:{}", lit.value), ty),
+            AstKind::BooleanLiteral(lit) => (format!("{ty}:{}", lit.value), ty),
+            _ => (ty.clone(), ty),
+        };
+        let span = kind.span();
+        let mut node = TreeNode::new(label, value, self.id_counter);
+        node.lines =
+            Some((self.line_of(span.start), self.line_of(span.end.max(span.start + 1) - 1)));
+        self.stack.push(Some(node));
+        self.id_counter += 1;
+    }
+
+    fn leave_node(&mut self, _kind: AstKind<'a>) {
+        if let Some(Some(node)) = self.stack.pop() {
+            self.add_to_parent(node);
+        }
+    }
+}
+
 pub fn ast_to_tree_node(program: &Program, id_counter: &mut usize) -> Rc<TreeNode> {
-    let mut root = TreeNode::new("Program".to_string(), "Program".to_string(), *id_counter);
-    *id_counter += 1;
-
-    for stmt in &program.body {
-        if let Some(child) = statement_to_tree_node(stmt, id_counter) {
-            root.add_child(child);
-        }
-    }
-
-    Rc::new(root)
-}
-
-fn statement_to_tree_node(stmt: &Statement, id_counter: &mut usize) -> Option<Rc<TreeNode>> {
-    match stmt {
-        Statement::FunctionDeclaration(func) => {
-            function_declaration_to_tree_node(func, id_counter, "Function")
-        }
-        Statement::ClassDeclaration(class) => {
-            class_declaration_to_tree_node(class, id_counter, "Class")
-        }
-        Statement::VariableDeclaration(var_decl) => {
-            variable_declaration_to_tree_node(var_decl, id_counter)
-        }
-        Statement::ExpressionStatement(expr_stmt) => {
-            expression_to_tree_node(&expr_stmt.expression, id_counter)
-        }
-        Statement::BlockStatement(block) => block_statement_to_tree_node(block, id_counter),
-        Statement::ExportNamedDeclaration(export) => {
-            if let Some(decl) = &export.declaration {
-                declaration_to_tree_node(decl, id_counter)
-            } else {
-                let node = TreeNode::new(
-                    "ExportNamedDeclaration".to_string(),
-                    "ExportNamedDeclaration".to_string(),
-                    *id_counter,
-                );
-                *id_counter += 1;
-                Some(Rc::new(node))
-            }
-        }
-        Statement::ExportDefaultDeclaration(export) => {
-            export_default_declaration_to_tree_node(&export.declaration, id_counter)
-        }
-        Statement::IfStatement(if_stmt) => {
-            let mut node =
-                TreeNode::new("IfStatement".to_string(), "IfStatement".to_string(), *id_counter);
-            *id_counter += 1;
-
-            // Add test expression
-            if let Some(test_node) = expression_to_tree_node(&if_stmt.test, id_counter) {
-                node.add_child(test_node);
-            }
-
-            // Add consequent
-            if let Some(cons_node) = statement_to_tree_node(&if_stmt.consequent, id_counter) {
-                node.add_child(cons_node);
-            }
-
-            // Add alternate if exists
-            if let Some(alt) = &if_stmt.alternate {
-                if let Some(alt_node) = statement_to_tree_node(alt, id_counter) {
-                    node.add_child(alt_node);
-                }
-            }
-
-            Some(Rc::new(node))
-        }
-        Statement::ReturnStatement(ret_stmt) => {
-            let mut node = TreeNode::new(
-                "ReturnStatement".to_string(),
-                "ReturnStatement".to_string(),
-                *id_counter,
-            );
-            *id_counter += 1;
-
-            if let Some(arg) = &ret_stmt.argument {
-                if let Some(arg_node) = expression_to_tree_node(arg, id_counter) {
-                    node.add_child(arg_node);
-                }
-            }
-
-            Some(Rc::new(node))
-        }
-        _ => {
-            // For other statement types, create a generic node
-            let node = TreeNode::new("Statement".to_string(), "Statement".to_string(), *id_counter);
-            *id_counter += 1;
-            Some(Rc::new(node))
-        }
-    }
-}
-
-fn declaration_to_tree_node(decl: &Declaration, id_counter: &mut usize) -> Option<Rc<TreeNode>> {
-    match decl {
-        Declaration::FunctionDeclaration(func) => {
-            function_declaration_to_tree_node(func, id_counter, "Function")
-        }
-        Declaration::ClassDeclaration(class) => {
-            class_declaration_to_tree_node(class, id_counter, "Class")
-        }
-        Declaration::VariableDeclaration(var_decl) => {
-            variable_declaration_to_tree_node(var_decl, id_counter)
-        }
-        _ => {
-            let node =
-                TreeNode::new("Declaration".to_string(), "Declaration".to_string(), *id_counter);
-            *id_counter += 1;
-            Some(Rc::new(node))
-        }
-    }
-}
-
-fn export_default_declaration_to_tree_node(
-    decl: &ExportDefaultDeclarationKind,
-    id_counter: &mut usize,
-) -> Option<Rc<TreeNode>> {
-    match decl {
-        ExportDefaultDeclarationKind::FunctionDeclaration(func) => {
-            function_declaration_to_tree_node(func, id_counter, "DefaultFunction")
-        }
-        ExportDefaultDeclarationKind::ClassDeclaration(class) => {
-            class_declaration_to_tree_node(class, id_counter, "DefaultClass")
-        }
-        _ => {
-            let node = TreeNode::new(
-                "ExportDefaultDeclaration".to_string(),
-                "ExportDefaultDeclaration".to_string(),
-                *id_counter,
-            );
-            *id_counter += 1;
-            Some(Rc::new(node))
-        }
-    }
-}
-
-fn function_declaration_to_tree_node(
-    func: &Function,
-    id_counter: &mut usize,
-    default_label: &str,
-) -> Option<Rc<TreeNode>> {
-    let label = func.id.as_ref().map_or(default_label, |id| id.name.as_str()).to_string();
-    let mut node = TreeNode::new(label, "FunctionDeclaration".to_string(), *id_counter);
-    *id_counter += 1;
-
-    for param in &func.params.items {
-        if let Some(param_node) = formal_parameter_to_tree_node(param, id_counter) {
-            node.add_child(param_node);
-        }
-    }
-
-    if let Some(body) = &func.body {
-        if let Some(body_node) = function_body_to_tree_node(body, id_counter) {
-            node.add_child(body_node);
-        }
-    }
-
-    Some(Rc::new(node))
-}
-
-fn class_declaration_to_tree_node(
-    class: &Class,
-    id_counter: &mut usize,
-    default_label: &str,
-) -> Option<Rc<TreeNode>> {
-    let label = class.id.as_ref().map_or(default_label, |id| id.name.as_str()).to_string();
-    let mut node = TreeNode::new(label, "ClassDeclaration".to_string(), *id_counter);
-    *id_counter += 1;
-
-    for element in &class.body.body {
-        if let Some(elem_node) = class_element_to_tree_node(element, id_counter) {
-            node.add_child(elem_node);
-        }
-    }
-
-    Some(Rc::new(node))
-}
-
-fn variable_declaration_to_tree_node(
-    var_decl: &VariableDeclaration,
-    id_counter: &mut usize,
-) -> Option<Rc<TreeNode>> {
-    let mut node = TreeNode::new(
-        "VariableDeclaration".to_string(),
-        "VariableDeclaration".to_string(),
-        *id_counter,
-    );
-    *id_counter += 1;
-
-    for decl in &var_decl.declarations {
-        if let Some(decl_node) = variable_declarator_to_tree_node(decl, id_counter) {
-            node.add_child(decl_node);
-        }
-    }
-
-    Some(Rc::new(node))
-}
-
-fn expression_to_tree_node(expr: &Expression, id_counter: &mut usize) -> Option<Rc<TreeNode>> {
-    match expr {
-        Expression::Identifier(ident) => {
-            let node = TreeNode::new(
-                ident.name.as_str().to_string(),
-                "Identifier".to_string(),
-                *id_counter,
-            );
-            *id_counter += 1;
-            Some(Rc::new(node))
-        }
-        Expression::StringLiteral(str_lit) => {
-            let label = format!("\"{}\"", str_lit.value.as_str());
-            let node = TreeNode::new(label, "StringLiteral".to_string(), *id_counter);
-            *id_counter += 1;
-            Some(Rc::new(node))
-        }
-        Expression::NumericLiteral(num_lit) => {
-            let label = num_lit.value.to_string();
-            let node = TreeNode::new(label, "NumericLiteral".to_string(), *id_counter);
-            *id_counter += 1;
-            Some(Rc::new(node))
-        }
-        Expression::BooleanLiteral(bool_lit) => {
-            let label = bool_lit.value.to_string();
-            let node = TreeNode::new(label, "BooleanLiteral".to_string(), *id_counter);
-            *id_counter += 1;
-            Some(Rc::new(node))
-        }
-        Expression::BinaryExpression(bin_expr) => {
-            let mut node = TreeNode::new(
-                format!("{:?}", bin_expr.operator),
-                "BinaryExpression".to_string(),
-                *id_counter,
-            );
-            *id_counter += 1;
-
-            if let Some(left_node) = expression_to_tree_node(&bin_expr.left, id_counter) {
-                node.add_child(left_node);
-            }
-
-            if let Some(right_node) = expression_to_tree_node(&bin_expr.right, id_counter) {
-                node.add_child(right_node);
-            }
-
-            Some(Rc::new(node))
-        }
-        Expression::CallExpression(call_expr) => {
-            let mut node = TreeNode::new(
-                "CallExpression".to_string(),
-                "CallExpression".to_string(),
-                *id_counter,
-            );
-            *id_counter += 1;
-
-            if let Some(callee_node) = expression_to_tree_node(&call_expr.callee, id_counter) {
-                node.add_child(callee_node);
-            }
-
-            for arg in &call_expr.arguments {
-                if let Some(expr) = arg.as_expression() {
-                    if let Some(arg_node) = expression_to_tree_node(expr, id_counter) {
-                        node.add_child(arg_node);
-                    }
-                }
-            }
-
-            Some(Rc::new(node))
-        }
-        Expression::ArrowFunctionExpression(arrow) => {
-            let mut node = TreeNode::new(
-                "ArrowFunction".to_string(),
-                "ArrowFunctionExpression".to_string(),
-                *id_counter,
-            );
-            *id_counter += 1;
-
-            // Add parameters
-            for param in &arrow.params.items {
-                if let Some(param_node) = formal_parameter_to_tree_node(param, id_counter) {
-                    node.add_child(param_node);
-                }
-            }
-
-            // Add body
-            if arrow.expression {
-                // Expression body (e.g., => x + 1)
-                if let Some(Statement::ExpressionStatement(expr_stmt)) =
-                    arrow.body.statements.first()
-                {
-                    if let Some(expr_node) =
-                        expression_to_tree_node(&expr_stmt.expression, id_counter)
-                    {
-                        node.add_child(expr_node);
-                    }
-                }
-            } else {
-                // Block body (e.g., => { return x + 1; })
-                if let Some(body_node) = function_body_to_tree_node(&arrow.body, id_counter) {
-                    node.add_child(body_node);
-                }
-            }
-
-            Some(Rc::new(node))
-        }
-        _ => {
-            // For other expression types, create a generic node
-            let node =
-                TreeNode::new("Expression".to_string(), "Expression".to_string(), *id_counter);
-            *id_counter += 1;
-            Some(Rc::new(node))
-        }
-    }
-}
-
-fn formal_parameter_to_tree_node(
-    param: &FormalParameter,
-    id_counter: &mut usize,
-) -> Option<Rc<TreeNode>> {
-    let label = match &param.pattern {
-        BindingPattern::BindingIdentifier(ident) => ident.name.as_str().to_string(),
-        _ => "Parameter".to_string(),
+    let line_starts = std::iter::once(0)
+        .chain(program.source_text.match_indices('\n').map(|(i, _)| i as u32 + 1))
+        .collect();
+    let mut builder = TreeBuilder {
+        stack: Vec::new(),
+        root: None,
+        id_counter: *id_counter,
+        skip_name: None,
+        implicit_returns: Vec::new(),
+        line_starts,
     };
-    let node = TreeNode::new(label, "Parameter".to_string(), *id_counter);
-    *id_counter += 1;
-    Some(Rc::new(node))
-}
-
-fn function_body_to_tree_node(body: &FunctionBody, id_counter: &mut usize) -> Option<Rc<TreeNode>> {
-    let mut node =
-        TreeNode::new("BlockStatement".to_string(), "BlockStatement".to_string(), *id_counter);
-    *id_counter += 1;
-
-    for stmt in &body.statements {
-        if let Some(stmt_node) = statement_to_tree_node(stmt, id_counter) {
-            node.add_child(stmt_node);
-        }
-    }
-
-    Some(Rc::new(node))
-}
-
-fn block_statement_to_tree_node(
-    block: &BlockStatement,
-    id_counter: &mut usize,
-) -> Option<Rc<TreeNode>> {
-    let mut node =
-        TreeNode::new("BlockStatement".to_string(), "BlockStatement".to_string(), *id_counter);
-    *id_counter += 1;
-
-    for stmt in &block.body {
-        if let Some(stmt_node) = statement_to_tree_node(stmt, id_counter) {
-            node.add_child(stmt_node);
-        }
-    }
-
-    Some(Rc::new(node))
-}
-
-fn variable_declarator_to_tree_node(
-    decl: &VariableDeclarator,
-    id_counter: &mut usize,
-) -> Option<Rc<TreeNode>> {
-    let label = match &decl.id {
-        BindingPattern::BindingIdentifier(ident) => ident.name.as_str().to_string(),
-        _ => "Variable".to_string(),
-    };
-    let mut node = TreeNode::new(label, "VariableDeclarator".to_string(), *id_counter);
-    *id_counter += 1;
-
-    if let Some(init) = &decl.init {
-        if let Some(init_node) = expression_to_tree_node(init, id_counter) {
-            node.add_child(init_node);
-        }
-    }
-
-    Some(Rc::new(node))
-}
-
-fn class_element_to_tree_node(
-    element: &ClassElement,
-    id_counter: &mut usize,
-) -> Option<Rc<TreeNode>> {
-    match element {
-        ClassElement::MethodDefinition(method) => {
-            let label = match &method.key {
-                PropertyKey::StaticIdentifier(ident) => ident.name.as_str().to_string(),
-                PropertyKey::PrivateIdentifier(ident) => format!("#{}", ident.name.as_str()),
-                _ => "Method".to_string(),
-            };
-            let mut node = TreeNode::new(label, "MethodDefinition".to_string(), *id_counter);
-            *id_counter += 1;
-
-            // Add method body
-            if let Some(body) = &method.value.body {
-                if let Some(body_node) = function_body_to_tree_node(body, id_counter) {
-                    node.add_child(body_node);
-                }
-            }
-
-            Some(Rc::new(node))
-        }
-        ClassElement::PropertyDefinition(prop) => {
-            let label = match &prop.key {
-                PropertyKey::StaticIdentifier(ident) => ident.name.as_str().to_string(),
-                PropertyKey::PrivateIdentifier(ident) => format!("#{}", ident.name.as_str()),
-                _ => "Property".to_string(),
-            };
-            let node = TreeNode::new(label, "PropertyDefinition".to_string(), *id_counter);
-            *id_counter += 1;
-            Some(Rc::new(node))
-        }
-        _ => None,
-    }
+    builder.visit_program(program);
+    *id_counter = builder.id_counter;
+    Rc::new(
+        builder
+            .root
+            .unwrap_or_else(|| TreeNode::new("Program".to_string(), "Program".to_string(), 0)),
+    )
 }
