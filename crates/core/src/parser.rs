@@ -3,7 +3,7 @@ use oxc_ast::ast::Program;
 use oxc_ast::AstKind;
 use oxc_ast_visit::Visit;
 use oxc_parser::Parser;
-use oxc_span::{SourceType, Span};
+use oxc_span::{GetSpan, SourceType, Span};
 use std::rc::Rc;
 
 use crate::tree::TreeNode;
@@ -43,6 +43,9 @@ struct TreeBuilder {
     id_counter: usize,
     /// Span of the name of the function being entered, which is left out of the tree.
     skip_name: Option<Span>,
+    /// Spans of the statements that hold an arrow's expression body (`() => g()`).
+    /// They become `ReturnStatement`, so `() => g()` differs from `() => { g(); }`.
+    implicit_returns: Vec<Span>,
 }
 
 impl TreeBuilder {
@@ -64,25 +67,39 @@ impl<'a> Visit<'a> for TreeBuilder {
         }
         let ty = format!("{:?}", kind.ty());
         let (label, value) = match kind {
-            AstKind::ExpressionStatement(_) => {
-                self.stack.push(None);
-                return;
+            AstKind::ExpressionStatement(stmt) => {
+                if !self.implicit_returns.contains(&stmt.span) {
+                    self.stack.push(None);
+                    return;
+                }
+                ("ReturnStatement".to_string(), "ReturnStatement".to_string())
             }
             AstKind::Function(func) => {
                 self.skip_name = func.id.as_ref().map(|id| id.span);
                 ("Function".to_string(), ty)
             }
-            AstKind::ArrowFunctionExpression(_) => ("Function".to_string(), ty),
+            AstKind::ArrowFunctionExpression(arrow) => {
+                if arrow.expression {
+                    self.implicit_returns.extend(arrow.body.statements.first().map(GetSpan::span));
+                }
+                ("Function".to_string(), ty)
+            }
             // Identifiers are labelled by their name, so a rename costs `rename_cost`.
             AstKind::IdentifierReference(ident) => (ident.name.to_string(), ident.name.to_string()),
             AstKind::BindingIdentifier(ident) => (ident.name.to_string(), ident.name.to_string()),
             AstKind::IdentifierName(ident) => (ident.name.to_string(), ident.name.to_string()),
+            AstKind::PrivateIdentifier(ident) => {
+                (format!("#{}", ident.name), format!("#{}", ident.name))
+            }
             // Operators and literals are part of what code does: `a + b` is not `a - b`.
             AstKind::BinaryExpression(expr) => (format!("{ty}:{}", expr.operator.as_str()), ty),
             AstKind::LogicalExpression(expr) => (format!("{ty}:{}", expr.operator.as_str()), ty),
             AstKind::AssignmentExpression(expr) => (format!("{ty}:{}", expr.operator.as_str()), ty),
             AstKind::UnaryExpression(expr) => (format!("{ty}:{}", expr.operator.as_str()), ty),
-            AstKind::UpdateExpression(expr) => (format!("{ty}:{}", expr.operator.as_str()), ty),
+            AstKind::UpdateExpression(expr) => {
+                let fix = if expr.prefix { "prefix" } else { "postfix" };
+                (format!("{ty}:{}:{fix}", expr.operator.as_str()), ty)
+            }
             AstKind::StringLiteral(lit) => (format!("{ty}:{}", lit.value), ty),
             AstKind::NumericLiteral(lit) => (format!("{ty}:{}", lit.value), ty),
             AstKind::BooleanLiteral(lit) => (format!("{ty}:{}", lit.value), ty),
@@ -100,8 +117,13 @@ impl<'a> Visit<'a> for TreeBuilder {
 }
 
 pub fn ast_to_tree_node(program: &Program, id_counter: &mut usize) -> Rc<TreeNode> {
-    let mut builder =
-        TreeBuilder { stack: Vec::new(), root: None, id_counter: *id_counter, skip_name: None };
+    let mut builder = TreeBuilder {
+        stack: Vec::new(),
+        root: None,
+        id_counter: *id_counter,
+        skip_name: None,
+        implicit_returns: Vec::new(),
+    };
     builder.visit_program(program);
     *id_counter = builder.id_counter;
     Rc::new(
